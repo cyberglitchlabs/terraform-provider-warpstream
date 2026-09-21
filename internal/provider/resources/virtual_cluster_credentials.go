@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -12,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -22,8 +24,9 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource              = &virtualClusterCredentialsResource{}
-	_ resource.ResourceWithConfigure = &virtualClusterCredentialsResource{}
+	_ resource.Resource                     = &virtualClusterCredentialsResource{}
+	_ resource.ResourceWithConfigure        = &virtualClusterCredentialsResource{}
+	_ resource.ResourceWithConfigValidators = &virtualClusterCredentialsResource{}
 )
 
 // NewVirtualClusterCredentialsResource is a helper function to simplify the provider implementation.
@@ -42,6 +45,8 @@ type virtualClusterCredentialsModel struct {
 	Name                types.String `tfsdk:"name"`
 	UserName            types.String `tfsdk:"username"`
 	Password            types.String `tfsdk:"password"`
+	PasswordWO          types.String `tfsdk:"password_wo"`
+	PasswordWOVersion   types.Int64  `tfsdk:"password_wo_version"`
 	CreatedAt           types.String `tfsdk:"created_at"`
 	AgentPoolID         types.String `tfsdk:"agent_pool"` // Ignored by the backend, deprecated here.
 	VirtualClusterID    types.String `tfsdk:"virtual_cluster_id"`
@@ -136,13 +141,58 @@ The WarpStream provider must be authenticated with an application key to consume
 				Computed:    true,
 			},
 			"password": schema.StringAttribute{
-				Description: "Generated password from credential creation. If terraform importing, this value will be unset.",
-				Computed:    true,
-				Sensitive:   true,
-				Optional:    true,
+				Description: "Generated password from credential creation. If terraform importing, " +
+					"or if `password_wo` was used, this value will be unset. " +
+					"Prefer the write-only `password_wo` argument: this attribute is persisted to " +
+					"Terraform state in plaintext. Deleting this argument from your configuration " +
+					"does not remove the value from state: the attribute is Optional and Computed, " +
+					"so Terraform keeps the prior value and the plan is empty. To get the plaintext " +
+					"out of state, migrate to `password_wo` (which replaces the credentials) or " +
+					"taint the resource.",
+				Computed:  true,
+				Sensitive: true,
+				Optional:  true,
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
+					// Carries a null state value forward instead of leaving the plan unknown
+					// (see 3fe77b9), which `password` now stores on the `password_wo` path.
+					// Plan clarity only: it drops a spurious second "forces replacement"
+					// reason on `password` during a rotation. It does not prevent drift here -
+					// every plan that could go unknown on this resource is already a replace,
+					// whose create half re-plans against a null prior state where both this
+					// modifier and the stock one bail. Do not drop it as "unnecessary": it
+					// becomes load-bearing the moment a non-replacing attribute is added.
+					useStateForUnknownIncludingNull(),
 					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"password_wo": schema.StringAttribute{
+				Description: "Write-only password to assign to the new credentials, instead of letting " +
+					"WarpStream generate a random one. Unlike `password`, this value is never written " +
+					"to Terraform state. Requires Terraform 1.11 or later. Conflicts with `password`. " +
+					"Must be set together with `password_wo_version`; increment that counter to rotate. " +
+					"Assign this from an `ephemeral = true` variable or an ephemeral resource: a merely " +
+					"`sensitive` variable is still recorded in a saved plan file. Note that " +
+					"Terraform's `TF_LOG_SDK_PROTO_DATA_DIR` debug mode records the apply-time " +
+					"configuration, including write-only values, to files on disk in plaintext.",
+				Optional:  true,
+				Sensitive: true,
+				WriteOnly: true,
+				// Computed is rejected by the framework on a write-only attribute.
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+				},
+			},
+			"password_wo_version": schema.Int64Attribute{
+				Description: "Version counter for `password_wo`. Increment it to rotate the password. " +
+					"Must be set together with `password_wo`. WarpStream credentials cannot be updated " +
+					"in place, so rotating replaces them and issues a new username: any client still " +
+					"using the old credentials is locked out. Adding the pair to existing or imported " +
+					"credentials replaces them for the same reason. Removing the pair replaces them " +
+					"too, and downgrades the credentials back to a WarpStream-generated password " +
+					"that IS persisted to state in plaintext.",
+				Optional: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.RequiresReplace(),
 				},
 			},
 			"cluster_superuser": schema.BoolAttribute{
@@ -164,6 +214,24 @@ The WarpStream provider must be authenticated with an application key to consume
 				},
 			},
 		},
+	}
+}
+
+// ConfigValidators enforces the relationship between `password`, `password_wo` and
+// `password_wo_version`.
+func (r *virtualClusterCredentialsResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
+	return []resource.ConfigValidator{
+		// One secret source, not two.
+		resourcevalidator.Conflicting(
+			path.MatchRoot("password"),
+			path.MatchRoot("password_wo"),
+		),
+		// password_wo without a version has no rotation path; a version without password_wo
+		// only forces pointless replaces.
+		resourcevalidator.RequiredTogether(
+			path.MatchRoot("password_wo"),
+			path.MatchRoot("password_wo_version"),
+		),
 	}
 }
 
@@ -194,10 +262,51 @@ func (r *virtualClusterCredentialsResource) Create(ctx context.Context, req reso
 		return
 	}
 
-	// Create new virtual cluster credentials
-	var importedPassword *string
+	// Create new virtual cluster credentials.
+	//
+	// Write-only values are null in plan and state; read them from config.
+	var passwordWO types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("password_wo"), &passwordWO)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
-	if !plan.Password.IsUnknown() && !plan.Password.IsNull() {
+	// Defence in depth. ConfigValidators skip unknown values, so an expression that is unknown
+	// at plan time bypasses them there; Terraform core re-runs ValidateResourceConfig during the
+	// apply walk once the value is known, which catches the last two of these before Create is
+	// ever called. These guards exist so a future protocol change cannot turn that into a
+	// credential created with a password nobody asked for.
+	if passwordWO.IsUnknown() {
+		resp.Diagnostics.AddAttributeError(path.Root("password_wo"),
+			"Unresolved Write-Only Password",
+			"`password_wo` is still unknown during apply, so the provider cannot create the "+
+				"credentials: ValueStringPointer() on an unknown value yields an empty string, "+
+				"so it would send an empty password. Ensure any expression used for "+
+				"`password_wo` can be resolved before apply.")
+		return
+	}
+	if !passwordWO.IsNull() && !plan.Password.IsNull() && !plan.Password.IsUnknown() {
+		resp.Diagnostics.AddAttributeError(path.Root("password_wo"),
+			"Invalid Attribute Combination",
+			"`password` and `password_wo` cannot both be set.")
+		return
+	}
+	if !passwordWO.IsNull() && plan.PasswordWOVersion.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("password_wo_version"),
+			"Missing Write-Only Password Version",
+			"`password_wo_version` must be set whenever `password_wo` is set: without it there "+
+				"is no way to rotate the password later.")
+		return
+	}
+
+	// Mutually exclusive via ConfigValidators, so at most one branch is taken.
+	var importedPassword *string
+	writeOnly := !passwordWO.IsNull()
+
+	switch {
+	case writeOnly:
+		importedPassword = passwordWO.ValueStringPointer()
+	case !plan.Password.IsUnknown() && !plan.Password.IsNull():
 		importedPassword = plan.Password.ValueStringPointer()
 	}
 
@@ -210,16 +319,25 @@ func (r *virtualClusterCredentialsResource) Create(ctx context.Context, req reso
 		return
 	}
 
+	// On the write-only path the secret must not reach state. `password` is Computed and was
+	// planned unknown; resolving unknown to null is permitted and does not trip the post-apply
+	// consistency check.
+	password := types.StringValue(c.Password)
+	if writeOnly {
+		password = types.StringNull()
+	}
+
 	// Map response body to schema and populate Computed attribute values
 	newPlan := virtualClusterCredentialsModel{
-		ID:               types.StringValue(c.ID),
-		Name:             types.StringValue(c.Name),
-		AgentPoolID:      plan.AgentPoolID,
-		CreatedAt:        types.StringValue(c.CreatedAt), // null
-		UserName:         types.StringValue(c.UserName),
-		Password:         types.StringValue(c.Password),
-		ClusterSuperuser: types.BoolValue(c.ClusterSuperuser),
-		ReadOnly:         types.BoolValue(c.ReadOnly),
+		ID:                types.StringValue(c.ID),
+		Name:              types.StringValue(c.Name),
+		AgentPoolID:       plan.AgentPoolID,
+		CreatedAt:         types.StringValue(c.CreatedAt), // null
+		UserName:          types.StringValue(c.UserName),
+		Password:          password,
+		PasswordWOVersion: plan.PasswordWOVersion,
+		ClusterSuperuser:  types.BoolValue(c.ClusterSuperuser),
+		ReadOnly:          types.BoolValue(c.ReadOnly),
 	}
 
 	setVirtualClusterIDWithDeprecation(plan, &newPlan)
@@ -281,14 +399,16 @@ func (r *virtualClusterCredentialsResource) Read(ctx context.Context, req resour
 
 	// Overwrite Virtual Cluster Credentials with refreshed state
 	newState := virtualClusterCredentialsModel{
-		ID:               types.StringValue(c.ID),
-		Name:             types.StringValue(c.Name),
-		UserName:         types.StringValue(c.UserName),
-		Password:         state.Password,
-		AgentPoolID:      state.AgentPoolID,
-		CreatedAt:        types.StringValue(c.CreatedAt),
-		ClusterSuperuser: types.BoolValue(c.ClusterSuperuser),
-		ReadOnly:         types.BoolValue(c.ReadOnly),
+		ID:       types.StringValue(c.ID),
+		Name:     types.StringValue(c.Name),
+		UserName: types.StringValue(c.UserName),
+		Password: state.Password,
+		// Config-only: carry it forward or every refresh drops it and produces a permanent diff.
+		PasswordWOVersion: state.PasswordWOVersion,
+		AgentPoolID:       state.AgentPoolID,
+		CreatedAt:         types.StringValue(c.CreatedAt),
+		ClusterSuperuser:  types.BoolValue(c.ClusterSuperuser),
+		ReadOnly:          types.BoolValue(c.ReadOnly),
 	}
 
 	setVirtualClusterIDWithDeprecation(state, &newState)
@@ -302,7 +422,19 @@ func (r *virtualClusterCredentialsResource) Read(ctx context.Context, req resour
 }
 
 // Update updates the resource and sets the updated Terraform state on success.
-func (r *virtualClusterCredentialsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+//
+// Unreachable by construction: every configurable attribute carries a RequiresReplace plan
+// modifier, and `password_wo` is write-only so it is null in both plan and state and can never
+// produce a diff. Nothing else asserted that invariant, so assert it here rather than silently
+// no-op'ing if a future non-replacing attribute is added.
+func (r *virtualClusterCredentialsResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
+	resp.Diagnostics.AddError(
+		"Update Not Supported",
+		"WarpStream credentials cannot be modified in place. Every configurable attribute of "+
+			"this resource requires replacement, so this method should be unreachable; reaching "+
+			"it means an attribute was added without a RequiresReplace plan modifier. Please "+
+			"report this to the provider developers.",
+	)
 }
 
 // Delete deletes the resource and removes the Terraform state on success.
@@ -408,6 +540,15 @@ func (r *virtualClusterCredentialsResource) ImportState(
 	}
 
 	resp.State.SetAttribute(ctx, path.Root("virtual_cluster_id"), *virtualClusterID)
+
+	resp.Diagnostics.AddWarning(
+		"Imported Credentials Password Is Not In State",
+		"The password of an imported credential is not available from the WarpStream API, so "+
+			"`password` is null in state. Adding `password_wo` and `password_wo_version` to this "+
+			"resource's configuration will REPLACE the credentials with a new username, locking "+
+			"out any client still using the current ones. Omit both attributes to manage the "+
+			"imported credentials without replacing them.",
+	)
 }
 
 // getVirtualClusterIDWithDeprecation is a helper to read virtual cluster ID from the new or old field,
