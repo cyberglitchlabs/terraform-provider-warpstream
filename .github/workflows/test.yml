@@ -50,7 +50,8 @@ jobs:
           cache: true
       - uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: "1.10.4"
+          # >= 1.11 so 'terraform providers schema -json' includes write_only for tfplugindocs.
+          terraform_version: "1.11.4"
       - run: go generate ./...
       - name: git diff
         run: |
@@ -71,6 +72,8 @@ jobs:
           - '1.0.*'
           - '1.2.*'
           - '1.6.*'
+          # Write-only tests are SkipBelow(1.11), and a skip reports as a pass.
+          - '1.11.*'
     steps:
       - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
       - uses: actions/setup-go@93397bea11091df50f3d7e59dc26a7711a8bcfbe # v4.1.0
@@ -86,8 +89,29 @@ jobs:
         env:
           TF_ACC: "1"
           WARPSTREAM_API_KEY: ${{ secrets.TF_ACCEPTANCE_TEST_API_KEY }}
-        run: go test -v -cover -timeout 20m ./internal/provider/tests/ -skip TestAccAccountKey
+        run: |
+          set -o pipefail
+          go test -v -cover -timeout 20m ./internal/provider/tests/ -skip TestAccAccountKey \
+            | tee "$RUNNER_TEMP/acc.log"
         timeout-minutes: 25
+      # A SkipBelow skip reports as a pass, so assert the write-only tests actually ran.
+      # The expected count is derived from the test binary, not hard-coded, so it cannot rot.
+      - name: Assert write-only tests executed, not skipped
+        if: startsWith(matrix.terraform, '1.11')
+        run: |
+          set -o pipefail
+          expected=$(go test -list 'TestAccVirtualClusterCredentialsWriteOnly' ./internal/provider/tests/ \
+            | grep -c '^TestAccVirtualClusterCredentialsWriteOnly' || true)
+          expected=${expected:-0}
+          # ^-anchored: a t.Run subtest's "--- PASS:" line is indented and must not inflate the count.
+          n=$(grep -cE '^--- PASS: TestAccVirtualClusterCredentialsWriteOnly' "$RUNNER_TEMP/acc.log" || true)
+          n=${n:-0}
+          if [ "$expected" -lt 1 ] || [ "$n" -ne "$expected" ]; then
+            echo "expected $expected passing TestAccVirtualClusterCredentialsWriteOnly* tests, got $n (skipped? renamed? deleted?)"
+            grep -E -- '--- (PASS|FAIL|SKIP): TestAccVirtualClusterCredentialsWriteOnly' "$RUNNER_TEMP/acc.log" \
+              || echo "no TestAccVirtualClusterCredentialsWriteOnly results in the log at all"
+            exit 1
+          fi
         # Tests starting with TestAccAccountKey require an account key instead of an application key.
         # and tests starting with TestAccAccountKeySequential needs to be run sequentially.
       - name: Run acceptance tests that require an account key
